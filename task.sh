@@ -16,8 +16,23 @@ mysqldump --user="$DB_USER" ShopDB > "$backup_dir/full.sql"
 mysql --user="$DB_USER" ShopDBReserve < "$backup_dir/full.sql"
 
 # Data only: ShopDB -> ShopDBDevelopment
-# --insert-ignore skips rows copied by previous runs, so the job can run every night
-mysqldump --user="$DB_USER" --no-create-info --skip-triggers --insert-ignore ShopDB > "$backup_dir/data.sql"
-mysql --user="$DB_USER" ShopDBDevelopment < "$backup_dir/data.sql"
+# Old rows are deleted and current ones inserted in a single transaction: development
+# mirrors production, keeps its own schema, and stays unchanged if the import fails.
+# LOCK TABLES and ALTER TABLE would commit implicitly, so they are left out of the dump.
+mysqldump --user="$DB_USER" --no-create-info --skip-triggers --complete-insert \
+  --skip-add-locks --skip-disable-keys ShopDB > "$backup_dir/data.sql"
+
+mysql --user="$DB_USER" --batch --skip-column-names --execute="
+  SELECT CONCAT('DELETE FROM \`', table_name, '\`;')
+  FROM information_schema.tables
+  WHERE table_schema = 'ShopDB' AND table_type = 'BASE TABLE'" > "$backup_dir/delete.sql"
+
+{
+  echo "SET FOREIGN_KEY_CHECKS = 0;"
+  echo "START TRANSACTION;"
+  cat "$backup_dir/delete.sql" "$backup_dir/data.sql"
+  echo "COMMIT;"
+} > "$backup_dir/refresh.sql"
+mysql --user="$DB_USER" ShopDBDevelopment < "$backup_dir/refresh.sql"
 
 echo "Backup and restore completed"
